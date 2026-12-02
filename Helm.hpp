@@ -428,7 +428,7 @@ class Helm
         break;
       case ChassisMode::INDEPENDENT:
       case ChassisMode::ROTOR:
-        target_omega_ = 0.2f * MAX_CHASSIS_OMEGA;
+        target_omega_ = cmd_data_.z * MAX_CHASSIS_OMEGA;
         break;
       case ChassisMode::FOLLOW:
         /* 增加FOLLOW死区，避免不期望抖动 */
@@ -443,7 +443,7 @@ class Helm
           else
           {
             target_omega_ =
-                -pid_follow_.Calculate(0.0f, current_yaw_, dt_) * MAX_CHASSIS_OMEGA;
+                -pid_omega_.Calculate(0.0f, current_yaw_, dt_) * MAX_CHASSIS_OMEGA;
           }
         }
         break;

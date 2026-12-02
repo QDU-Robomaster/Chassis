@@ -31,7 +31,7 @@ depends: []
 #define M3508_NM_TO_LSB_RATIO 52437.5f /* 3508转子扭矩转化为电机控制单位的比例 */
 
 #define MECANUM_MOTOR_MAX_OMEGA 52.0f /* 麦轮输出轴最大角速度 rad/s */
-#define MECANUM_CHASSIS_MAX_POWER 70  /* 麦轮默认功率上限 W */
+#define MECANUM_CHASSIS_MAX_POWER 100  /* 麦轮默认功率上限 W */
 
 template <typename ChassisType>
 class Chassis;
@@ -436,7 +436,19 @@ class Mecanum
         break;
 
       case (ChassisMode::FOLLOW):
-        target_omega_ = -pid_follow_.Calculate(0.0f, -current_yaw_, dt_);
+      {
+        const float beta = LibXR::CycleValue<float>(current_yaw_) - 0.0f;
+        if (std::fabs(beta) < static_cast<float>(M_PI) / 90.0f)
+        {
+          /* 增加FOLLOW死区，避免不期望抖动 */
+          pid_follow_.Reset();
+          target_omega_ = 0.0f;
+        }
+        else
+        {
+          target_omega_ = -pid_follow_.Calculate(0.0f, -current_yaw_, dt_);
+        }
+      }
         break;
 
       default:
@@ -540,6 +552,19 @@ class Mecanum
     target_motor_omega_[3] =
         (target_vx_ - target_vy_ + target_omega_ * PARAM.wheel_to_center) /
         PARAM.wheel_radius;
+    measured_motor_omega_[0] =
+        (now_vx_ + now_vy_ + now_omega_ * PARAM.wheel_to_center) /
+        PARAM.wheel_radius;
+    measured_motor_omega_[1] =
+        (-now_vx_ + now_vy_ + now_omega_ * PARAM.wheel_to_center) /
+        PARAM.wheel_radius;
+    measured_motor_omega_[2] =
+        (-now_vx_ - now_vy_ + now_omega_ * PARAM.wheel_to_center) /
+        PARAM.wheel_radius;
+    measured_motor_omega_[3] =
+        (now_vx_ - now_vy_ + now_omega_ * PARAM.wheel_to_center) /
+        PARAM.wheel_radius;
+
   }
 
   /**
@@ -557,6 +582,7 @@ class Mecanum
     {
       for (int i = 0; i < 4; i++)
       {
+        Motor_now_omega_[i] = motor_feedback_[i].omega / PARAM.reduction_ratio;
         target_motor_current_[i] = pid_wheel_speed_[i].Calculate(
             target_motor_omega_[i], motor_feedback_[i].omega / PARAM.reduction_ratio,
             dt_);
@@ -598,8 +624,8 @@ class Mecanum
     /* 写入四路期望电流供限功率使用 */
     for (int i = 0; i < 4; i++)
     {
-      speed_error[i] =
-          target_motor_omega_[i] - motor_feedback_[i].omega / PARAM.reduction_ratio;
+      // speed_error[i] =
+      //     target_motor_omega_[i] - motor_feedback_[i].omega / PARAM.reduction_ratio;
       motor_data_.output_current_3508[i] =
           std::clamp(output_[i] * M3508_NM_TO_LSB_RATIO / PARAM.reduction_ratio,
                      -16384.0f, 16384.0f);
@@ -879,7 +905,7 @@ class Mecanum
       {
         continue;
       }
-      const float sign = target_motor_omega_[i] > 0.0f ? 1.0f : -1.0f;
+      const float sign = target_motor_omega_[i]  > 0.0f ? 1.0f : -1.0f;
       if (ACTUAL * sign < -FRICTION_OMEGA_DEADBAND)
       {
         continue;
@@ -1038,7 +1064,7 @@ class Mecanum
 
  private:
   const ChassisParam PARAM;
-
+  float measured_motor_omega_[4]{0.0f, 0.0f, 0.0f, 0.0f};
   static constexpr float GRAVITY_ACCELERATION = 9.80665f;
   /* 沿用舵轮前馈参数，保持现有 ChassisParam/YAML 构造接口。 */
   static constexpr uint32_t GRAVITY_FF_TIMEOUT_MS = 50;
@@ -1099,6 +1125,7 @@ class Mecanum
   float dt_ = 0;
   LibXR::MicrosecondTimestamp last_online_time_ = 0;
 
+  float Motor_now_omega_[4]{0.0f, 0.0f, 0.0f, 0.0f};
   Motor* motor_wheel_0_;
   Motor* motor_wheel_1_;
   Motor* motor_wheel_2_;

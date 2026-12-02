@@ -14,7 +14,7 @@ depends:
   ref: same-or-dev
 - id: QDU-Robomaster/Referee
   ref: same-or-dev
-- id: xrobot-org/MadgwickAHRS
+- id: xrobot-org/TiltAHRS
   ref: same-or-dev
 - id: QDU-Robomaster/Motor
   ref: same-or-dev
