@@ -639,10 +639,14 @@ class Helm
           motor_steer_feedback_[i].abs_angle - PARAM.steer_zero[i]);
       const float FORCE_X = TRANSLATION_FORCE_X - ROTATION_FORCE_SCALE * WHEEL_POSITION.y;
       const float FORCE_Y = TRANSLATION_FORCE_Y + ROTATION_FORCE_SCALE * WHEEL_POSITION.x;
-      /* 实际舵向的驱动正方向为 (sin(a), cos(a))。
-       * 投影已包含方向，不再按 motor_reverse 取反或重复乘 cos^3。 */
-      const float TORQUE_FF = PARAM.wheel_radius *
-                              (FORCE_X * sinf(STEER_ANGLE) + FORCE_Y * cosf(STEER_ANGLE));
+      // Projection carries the drive sign. A 180-degree steering flip preserves cos^2.
+      const float PROJECTED_FORCE =
+          FORCE_X * sinf(STEER_ANGLE) + FORCE_Y * cosf(STEER_ANGLE);
+      // Preserve braking when stopped. For aligned force and velocity this yields cos^3.
+      const float ALIGNMENT =
+          ZERO_CHASSIS_COMMAND ? 1.0f : cosf(target_angle_[i] - STEER_ANGLE);
+      const float TORQUE_FF =
+          PARAM.wheel_radius * PROJECTED_FORCE * ALIGNMENT * ALIGNMENT;
       if (std::isfinite(TORQUE_FF))
       {
         target_motor_torque_ff_[i] = TORQUE_FF;
