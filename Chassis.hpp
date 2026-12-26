@@ -133,6 +133,11 @@ class Chassis
     float friction_compensation_1 = 0.0f;  ///< Mecanum 1 号轮输出轴摩擦补偿力矩 (N*m)
     float friction_compensation_2 = 0.0f;  ///< Mecanum 2 号轮输出轴摩擦补偿力矩 (N*m)
     float friction_compensation_3 = 0.0f;  ///< Mecanum 3 号轮输出轴摩擦补偿力矩 (N*m)
+    // Helm steering encoder zeros (rad), in motor_steer_0 to motor_steer_3 order.
+    float steer_zero_0 = 0.0f;
+    float steer_zero_1 = 0.0f;
+    float steer_zero_2 = 0.0f;
+    float steer_zero_3 = 0.0f;
   };
 
   /**
@@ -324,6 +329,10 @@ class Chassis
     if constexpr (std::is_same_v<ChassisType, Helm>)
     {
       result.moment_of_inertia = param.moment_of_inertia;
+      result.steer_zero[0] = param.steer_zero_0;
+      result.steer_zero[1] = param.steer_zero_1;
+      result.steer_zero[2] = param.steer_zero_2;
+      result.steer_zero[3] = param.steer_zero_3;
     }
     if constexpr (std::is_same_v<ChassisType, Mecanum>)
     {

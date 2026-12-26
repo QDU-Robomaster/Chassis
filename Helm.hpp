@@ -86,6 +86,8 @@ class Helm
     float rotor_scale_lpf_alpha = 0.2f;  ///< 动态缩放的一阶低通系数
     ///< First-order low-pass coefficient of the dynamic scale
     float moment_of_inertia = 0.0f;  ///< Yaw inertia (kg*m^2), zero disables feedforward
+    LibXR::CycleValue<float>
+        steer_zero[4]{};  ///< Steering encoder zeros (rad), motors 0-3
   };
   /**
    * @brief 底盘模式。
@@ -633,8 +635,8 @@ class Helm
         continue;
       }
       const WheelPosition WHEEL_POSITION = GetWheelPosition(static_cast<uint8_t>(i));
-      const float STEER_ANGLE =
-          LibXR::CycleValue<float>(motor_steer_feedback_[i].abs_angle - zero_[i]);
+      const float STEER_ANGLE = LibXR::CycleValue<float>(
+          motor_steer_feedback_[i].abs_angle - PARAM.steer_zero[i]);
       const float FORCE_X = TRANSLATION_FORCE_X - ROTATION_FORCE_SCALE * WHEEL_POSITION.y;
       const float FORCE_Y = TRANSLATION_FORCE_Y + ROTATION_FORCE_SCALE * WHEEL_POSITION.x;
       /* 实际舵向的驱动正方向为 (sin(a), cos(a))。
@@ -760,8 +762,8 @@ class Helm
     const float FORCE_Y = MASS * a_gy / 4.0f;
     for (int i = 0; i < 4; i++)
     {
-      const float STEER_ANGLE =
-          LibXR::CycleValue<float>(motor_steer_feedback_[i].abs_angle - zero_[i]);
+      const float STEER_ANGLE = LibXR::CycleValue<float>(
+          motor_steer_feedback_[i].abs_angle - PARAM.steer_zero[i]);
       const float TORQUE = PARAM.wheel_radius *
                            (FORCE_X * sinf(STEER_ANGLE) + FORCE_Y * cosf(STEER_ANGLE));
       if (std::isfinite(TORQUE))
@@ -830,8 +832,8 @@ class Helm
             /* 仅轮速度近零时锁存舵角，避免零向量的目标舵角无定义。 */
             if (!steer_angle_held_[i])
             {
-              target_angle_[i] =
-                  LibXR::CycleValue<float>(motor_steer_feedback_[i].abs_angle - zero_[i]);
+              target_angle_[i] = LibXR::CycleValue<float>(
+                  motor_steer_feedback_[i].abs_angle - PARAM.steer_zero[i]);
               steer_angle_held_[i] = true;
             }
           }
@@ -868,7 +870,8 @@ class Helm
         motor_reverse_[i] = false;
         continue;
       }
-      if (fabs(LibXR::CycleValue(motor_steer_feedback_[i].abs_angle - zero_[i]) -
+      if (fabs(LibXR::CycleValue(motor_steer_feedback_[i].abs_angle -
+                                 PARAM.steer_zero[i]) -
                target_angle_[i]) > M_PI_2)
       {
         motor_reverse_[i] = true;
@@ -899,8 +902,8 @@ class Helm
       if (MOTOR_RPM_PER_MPS > 0.0f)
       {
         const WheelPosition WHEEL_POSITION = GetWheelPosition(static_cast<uint8_t>(i));
-        const float STEER_ANGLE =
-            LibXR::CycleValue<float>(motor_steer_feedback_[i].abs_angle - zero_[i]);
+        const float STEER_ANGLE = LibXR::CycleValue<float>(
+            motor_steer_feedback_[i].abs_angle - PARAM.steer_zero[i]);
         const float WHEEL_VX = measured_chassis_velocity_.x -
                                measured_chassis_velocity_.omega * WHEEL_POSITION.y;
         const float WHEEL_VY = measured_chassis_velocity_.y +
@@ -919,7 +922,7 @@ class Helm
       {
         steer_angle_[i] = pid_steer_angle_[i].Calculate(
             LibXR::CycleValue<float>(target_angle_[i] + static_cast<float>(M_PI) +
-                                     zero_[i]),
+                                     PARAM.steer_zero[i]),
             motor_steer_feedback_[i].abs_angle, dt_);
         steer_out_[i] = pid_steer_speed_[i].Calculate(
             steer_angle_[i],
@@ -928,8 +931,9 @@ class Helm
       }
       else
       {
-        steer_angle_[i] = pid_steer_angle_[i].Calculate(
-            target_angle_[i] + zero_[i], motor_steer_feedback_[i].abs_angle, dt_);
+        steer_angle_[i] =
+            pid_steer_angle_[i].Calculate(target_angle_[i] + PARAM.steer_zero[i],
+                                          motor_steer_feedback_[i].abs_angle, dt_);
         steer_out_[i] = pid_steer_speed_[i].Calculate(
             steer_angle_[i],
             motor_steer_feedback_[i].velocity * static_cast<float>(LibXR::TWO_PI) / 60.0f,
@@ -1073,8 +1077,8 @@ class Helm
     {
       const WheelPosition WHEEL_POSITION = GetWheelPosition(static_cast<uint8_t>(i));
       /* 舵向零位沿 +y，正角朝 +x；电机 reverse 已在反馈解码中处理。 */
-      const float STEER_ANGLE =
-          LibXR::CycleValue<float>(motor_steer_feedback_[i].abs_angle - zero_[i]);
+      const float STEER_ANGLE = LibXR::CycleValue<float>(
+          motor_steer_feedback_[i].abs_angle - PARAM.steer_zero[i]);
       const float WHEEL_SPEED = motor_wheel_feedback_[i].velocity * RPM_TO_LINEAR_SPEED;
       if (!std::isfinite(STEER_ANGLE) || !std::isfinite(WHEEL_SPEED))
       {
@@ -1129,7 +1133,6 @@ class Helm
   GravityFeedforwardDebug gravity_ff_debug_{};
 
   bool motor_reverse_[4]{false, false, false, false};
-  LibXR::CycleValue<float> zero_[4] = {1.10063124, 2.05323339, 3.2244277, 0.979446769};
   float current_yaw_ = 0.0f;
   float delta_yaw_ = 0.0f;
 
