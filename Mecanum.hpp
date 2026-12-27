@@ -14,6 +14,7 @@ depends: []
 
 #include "CMD.hpp"
 #include "Chassis.hpp"
+#include "ChassisMotion.hpp"
 #include "Motor.hpp"
 #include "PowerControl.hpp"
 #include "RMMotor.hpp"
@@ -23,6 +24,7 @@ depends: []
 #include "libxr_def.hpp"
 #include "libxr_rw.hpp"
 #include "libxr_time.hpp"
+#include "message.hpp"
 #include "pid.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
@@ -31,7 +33,7 @@ depends: []
 #define M3508_NM_TO_LSB_RATIO 52437.5f /* 3508转子扭矩转化为电机控制单位的比例 */
 
 #define MECANUM_MOTOR_MAX_OMEGA 52.0f /* 麦轮输出轴最大角速度 rad/s */
-#define MECANUM_CHASSIS_MAX_POWER 70  /* 麦轮默认功率上限 W */
+#define MECANUM_CHASSIS_MAX_POWER 50  /* 麦轮默认功率上限 W */
 
 template <typename ChassisType>
 class Chassis;
@@ -291,6 +293,12 @@ class Mecanum
 
     LibXR::Topic::ASyncSubscriber<CMD::ChassisCMD> cmd_suber(
         mecanum->topic_names_.chassis_cmd);
+    // 无自动指令发布者时也必须正常启动 / Never wait for an optional publisher.
+    LibXR::Topic::ASyncSubscriber<ChassisMotion::AutoCmd> auto_sub(
+        LibXR::Topic::FindOrCreate<ChassisMotion::AutoCmd>(
+            ChassisMotion::AUTO_CMD_TOPIC));
+    LibXR::Topic feedback_topic(LibXR::Topic::FindOrCreate<ChassisMotion::Feedback>(
+        ChassisMotion::FEEDBACK_TOPIC));
     LibXR::Topic::ASyncSubscriber<Referee::ChassisPack> referee_suber(
         mecanum->topic_names_.chassis_ref);
     LibXR::Topic::ASyncSubscriber<float> yawmotor_angle_suber("yawmotor_angle");
@@ -299,6 +307,7 @@ class Mecanum
         mecanum->topic_names_.gimbal_euler);
 
     cmd_suber.StartWaiting();
+    auto_sub.StartWaiting();
     referee_suber.StartWaiting();
     yawmotor_angle_suber.StartWaiting();
     euler_suber.StartWaiting();
@@ -313,9 +322,16 @@ class Mecanum
       if (cmd_suber.Available())
       {
         mecanum->cmd_data_ = cmd_suber.GetData();
+        mecanum->cmd_time_ = cmd_suber.GetTimestamp();
         cmd_suber.StartWaiting();
       }
 
+      if (auto_sub.Available())
+      {
+        mecanum->auto_cmd_ = auto_sub.GetData();
+        mecanum->auto_cmd_time_ = auto_sub.GetTimestamp();
+        auto_sub.StartWaiting();
+      }
       if (referee_suber.Available())
       {
         mecanum->referee_chassis_pack_ = referee_suber.GetData();
@@ -343,6 +359,7 @@ class Mecanum
       mecanum->Update();
       mecanum->UpdateCMD();
       mecanum->SelfResolution();
+      auto feedback = mecanum->MotionFeedback();
       mecanum->InverseKinematicsSolution();
       mecanum->DynamicInverseSolution();
       mecanum->GravityFeedforward();
@@ -351,6 +368,7 @@ class Mecanum
       mecanum->PowerControlUpdate();
       mecanum->mutex_.Unlock();
       mecanum->OutputToDynamics();
+      feedback_topic.Publish(feedback, mecanum->last_online_time_);
 
       mecanum->thread_.SleepUntil(last_time, 2);
     }
@@ -391,14 +409,22 @@ class Mecanum
   {
     mutex_.Lock();
     chassis_event_ = static_cast<ChassisMode>(mode);
-    pid_omega_.Reset();
-    pid_velocity_x_.Reset();
-    pid_velocity_y_.Reset();
-    for (int i = 0; i < 4; i++)
-    {
-      pid_wheel_speed_[i].Reset();
-    }
+    ResetDrivePids();
     mutex_.Unlock();
+  }
+
+  ChassisMotion::Feedback MotionFeedback() const
+  {
+    ChassisMotion::Feedback feedback{};
+    feedback.vy = now_vy_;
+    feedback.available = auto_allowed_ && !auto_inhibited_;
+    for (int i = 0; i < 4; ++i)
+    {
+      const float forward = i < 2 ? 1.0f : -1.0f;
+      feedback.wheel_torque[i] = forward * motor_feedback_[i].torque;
+      feedback.wheel_omega[i] = forward * motor_feedback_[i].omega;
+    }
+    return feedback;
   }
 
   /**
@@ -409,6 +435,38 @@ class Mecanum
   void UpdateCMD()
   {
     float max_v = PARAM.wheel_radius * MECANUM_MOTOR_MAX_OMEGA;
+
+    const uint64_t now = last_online_time_;
+    const bool cmd_fresh = cmd_->Online() && cmd_time_ != 0 &&
+                           now - cmd_time_ <= ChassisMotion::TIMEOUT_US &&
+                           std::isfinite(cmd_data_.y);
+    auto_allowed_ = feedback_valid_ && cmd_fresh &&
+                    cmd_->GetCtrlMode() == CMD::Mode::CMD_OP_CTRL &&
+                    (chassis_event_ == ChassisMode::INDEPENDENT ||
+                     chassis_event_ == ChassisMode::FOLLOW);
+    const bool fresh =
+        auto_cmd_time_ != 0 && now - auto_cmd_time_ <= ChassisMotion::TIMEOUT_US;
+    // 异常后必须先收到释放指令，避免恢复时沿用旧速度 / Require release after failure.
+    if (fresh && !auto_cmd_.active)
+      auto_inhibited_ = false;
+    else if (auto_cmd_.active && (!fresh || !auto_allowed_ ||
+                                  !std::isfinite(auto_cmd_.vy) || auto_cmd_.vy <= 0))
+      auto_inhibited_ = true;
+    const bool driving = auto_cmd_.active && !auto_inhibited_;
+    // 接管时不能复用过期摇杆量 / Never hand off to a stale stick sample.
+    if (auto_driving_ && !cmd_fresh) cmd_data_ = {};
+    if (auto_driving_ != driving)
+    {
+      auto_driving_ = driving;
+      pid_follow_.Reset();
+      ResetDrivePids();
+    }
+    if (driving)
+    {
+      target_vx_ = target_omega_ = 0;
+      target_vy_ = std::min(auto_cmd_.vy, max_v);
+      return;
+    }
 
     /* 先生成目标角速度 */
     switch (chassis_event_)
@@ -555,7 +613,7 @@ class Mecanum
       for (int i = 0; i < 4; i++)
       {
         output_[i] = target_motor_force_[i] * PARAM.wheel_radius +
-                     target_motor_current_[i] + gravity_torque_ff_[i] +
+                     target_motor_current_[i]  +
                      friction_torque_ff_[i];
       }
     }
@@ -1000,6 +1058,14 @@ class Mecanum
   }
 
  private:
+  void ResetDrivePids()
+  {
+    pid_omega_.Reset();
+    pid_velocity_x_.Reset();
+    pid_velocity_y_.Reset();
+    for (auto& pid : pid_wheel_speed_) pid.Reset();
+  }
+
   const ChassisParam PARAM;
 
   static constexpr float GRAVITY_ACCELERATION = 9.80665f;
@@ -1085,7 +1151,13 @@ class Mecanum
                                            LibXR::PID<float>(LibXR::PID<float>::Param())};
 
   CMD* cmd_;
-  CMD::ChassisCMD cmd_data_;
+  CMD::ChassisCMD cmd_data_{};
+  uint64_t cmd_time_ = 0;
+  ChassisMotion::AutoCmd auto_cmd_{};
+  uint64_t auto_cmd_time_ = 0;
+  bool auto_allowed_ = false;
+  bool auto_inhibited_ = false;
+  bool auto_driving_ = false;
 
   PowerControl* power_control_;
   PowerControlData power_control_data_;
