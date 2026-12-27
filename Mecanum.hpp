@@ -14,6 +14,7 @@ depends: []
 
 #include "CMD.hpp"
 #include "Chassis.hpp"
+#include "ChassisMotion.hpp"
 #include "Motor.hpp"
 #include "PowerControl.hpp"
 #include "RMMotor.hpp"
@@ -23,6 +24,7 @@ depends: []
 #include "libxr_def.hpp"
 #include "libxr_rw.hpp"
 #include "libxr_time.hpp"
+#include "message.hpp"
 #include "pid.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
@@ -32,7 +34,7 @@ depends: []
 #define M3508_NM_TO_LSB_RATIO 52437.5f /* 3508转子扭矩转化为电机控制单位的比例 */
 
 #define MECANUM_MOTOR_MAX_OMEGA 52.0f /* 麦轮输出轴最大角速度 rad/s */
-#define MECANUM_CHASSIS_MAX_POWER 100  /* 麦轮默认功率上限 W */
+#define MECANUM_CHASSIS_MAX_POWER 50  /* 麦轮默认功率上限 W */
 
 template <typename ChassisType>
 class Chassis;
@@ -292,17 +294,23 @@ class Mecanum
 
     LibXR::Topic::ASyncSubscriber<CMD::ChassisCMD> cmd_suber(
         mecanum->topic_names_.chassis_cmd);
+    // 无自动指令发布者时也必须正常启动 / Never wait for an optional publisher.
+    LibXR::Topic::ASyncSubscriber<ChassisMotion::AutoCmd> auto_sub(
+        LibXR::Topic::FindOrCreate<ChassisMotion::AutoCmd>(
+            ChassisMotion::AUTO_CMD_TOPIC));
+    LibXR::Topic feedback_topic(LibXR::Topic::FindOrCreate<ChassisMotion::Feedback>(
+        ChassisMotion::FEEDBACK_TOPIC));
     LibXR::Topic::ASyncSubscriber<Referee::ChassisPack> referee_suber(
         mecanum->topic_names_.chassis_ref);
     LibXR::Topic::ASyncSubscriber<float> yawmotor_angle_suber("yawmotor_angle");
-    LibXR::Topic::ASyncSubscriber<float> pitchmotor_angle_suber("pitchmotor_angle");
+    // 共用 Chassis 的姿态参数，麦轮在双板配置中订阅 MC02 的 chassis_euler。
     LibXR::Topic::ASyncSubscriber<LibXR::EulerAngle<float>> euler_suber(
         mecanum->topic_names_.gimbal_euler);
 
     cmd_suber.StartWaiting();
+    auto_sub.StartWaiting();
     referee_suber.StartWaiting();
     yawmotor_angle_suber.StartWaiting();
-    pitchmotor_angle_suber.StartWaiting();
     euler_suber.StartWaiting();
 
     mecanum->last_online_time_ = LibXR::Timebase::GetMicroseconds();
@@ -315,9 +323,16 @@ class Mecanum
       if (cmd_suber.Available())
       {
         mecanum->cmd_data_ = cmd_suber.GetData();
+        mecanum->cmd_time_ = cmd_suber.GetTimestamp();
         cmd_suber.StartWaiting();
       }
 
+      if (auto_sub.Available())
+      {
+        mecanum->auto_cmd_ = auto_sub.GetData();
+        mecanum->auto_cmd_time_ = auto_sub.GetTimestamp();
+        auto_sub.StartWaiting();
+      }
       if (referee_suber.Available())
       {
         mecanum->referee_chassis_pack_ = referee_suber.GetData();
@@ -329,23 +344,14 @@ class Mecanum
       {
         mecanum->current_yaw_ = LibXR::CycleValue<float>(yawmotor_angle_suber.GetData() -
                                                          mecanum->yawmotor_zero_);
-        mecanum->gravity_yaw_rx_time_ = LibXR::Timebase::GetMilliseconds();
-        mecanum->gravity_yaw_received_ = true;
         yawmotor_angle_suber.StartWaiting();
-      }
-
-      if (pitchmotor_angle_suber.Available())
-      {
-        mecanum->gravity_pitch_motor_angle_ = pitchmotor_angle_suber.GetData();
-        mecanum->gravity_pitch_rx_time_ = LibXR::Timebase::GetMilliseconds();
-        mecanum->gravity_pitch_received_ = true;
-        pitchmotor_angle_suber.StartWaiting();
       }
 
       if (euler_suber.Available())
       {
         mecanum->gravity_euler_ = euler_suber.GetData();
-        mecanum->gravity_euler_rx_time_ = LibXR::Timebase::GetMilliseconds();
+        // 本板 AHRS 保留 BMI088 的采样时间，线程延迟不能让旧姿态重新变新。
+        mecanum->gravity_sample_time_ = euler_suber.GetTimestamp();
         mecanum->gravity_euler_received_ = true;
         euler_suber.StartWaiting();
       }
@@ -354,6 +360,7 @@ class Mecanum
       mecanum->Update();
       mecanum->UpdateCMD();
       mecanum->SelfResolution();
+      auto feedback = mecanum->MotionFeedback();
       mecanum->InverseKinematicsSolution();
       mecanum->DynamicInverseSolution();
       mecanum->GravityFeedforward();
@@ -362,6 +369,7 @@ class Mecanum
       mecanum->PowerControlUpdate();
       mecanum->mutex_.Unlock();
       mecanum->OutputToDynamics();
+      feedback_topic.Publish(feedback, mecanum->last_online_time_);
 
       mecanum->thread_.SleepUntil(last_time, 2);
     }
@@ -402,14 +410,22 @@ class Mecanum
   {
     mutex_.Lock();
     chassis_event_ = static_cast<ChassisMode>(mode);
-    pid_omega_.Reset();
-    pid_velocity_x_.Reset();
-    pid_velocity_y_.Reset();
-    for (int i = 0; i < 4; i++)
-    {
-      pid_wheel_speed_[i].Reset();
-    }
+    ResetDrivePids();
     mutex_.Unlock();
+  }
+
+  ChassisMotion::Feedback MotionFeedback() const
+  {
+    ChassisMotion::Feedback feedback{};
+    feedback.vy = now_vy_;
+    feedback.available = auto_allowed_ && !auto_inhibited_;
+    for (int i = 0; i < 4; ++i)
+    {
+      const float forward = i < 2 ? 1.0f : -1.0f;
+      feedback.wheel_torque[i] = forward * motor_feedback_[i].torque;
+      feedback.wheel_omega[i] = forward * motor_feedback_[i].omega;
+    }
+    return feedback;
   }
 
   /**
@@ -420,6 +436,38 @@ class Mecanum
   void UpdateCMD()
   {
     float max_v = PARAM.wheel_radius * MECANUM_MOTOR_MAX_OMEGA;
+
+    const uint64_t now = last_online_time_;
+    const bool cmd_fresh = cmd_->Online() && cmd_time_ != 0 &&
+                           now - cmd_time_ <= ChassisMotion::TIMEOUT_US &&
+                           std::isfinite(cmd_data_.y);
+    auto_allowed_ = feedback_valid_ && cmd_fresh &&
+                    cmd_->GetCtrlMode() == CMD::Mode::CMD_OP_CTRL &&
+                    (chassis_event_ == ChassisMode::INDEPENDENT ||
+                     chassis_event_ == ChassisMode::FOLLOW);
+    const bool fresh =
+        auto_cmd_time_ != 0 && now - auto_cmd_time_ <= ChassisMotion::TIMEOUT_US;
+    // 异常后必须先收到释放指令，避免恢复时沿用旧速度 / Require release after failure.
+    if (fresh && !auto_cmd_.active)
+      auto_inhibited_ = false;
+    else if (auto_cmd_.active && (!fresh || !auto_allowed_ ||
+                                  !std::isfinite(auto_cmd_.vy) || auto_cmd_.vy <= 0))
+      auto_inhibited_ = true;
+    const bool driving = auto_cmd_.active && !auto_inhibited_;
+    // 接管时不能复用过期摇杆量 / Never hand off to a stale stick sample.
+    if (auto_driving_ && !cmd_fresh) cmd_data_ = {};
+    if (auto_driving_ != driving)
+    {
+      auto_driving_ = driving;
+      pid_follow_.Reset();
+      ResetDrivePids();
+    }
+    if (driving)
+    {
+      target_vx_ = target_omega_ = 0;
+      target_vy_ = std::min(auto_cmd_.vy, max_v);
+      return;
+    }
 
     /* 先生成目标角速度 */
     switch (chassis_event_)
@@ -592,7 +640,7 @@ class Mecanum
       for (int i = 0; i < 4; i++)
       {
         output_[i] = target_motor_force_[i] * PARAM.wheel_radius +
-                     target_motor_current_[i] + gravity_torque_ff_[i] +
+                     target_motor_current_[i]  +
                      friction_torque_ff_[i];
       }
     }
@@ -740,10 +788,9 @@ class Mecanum
   }
 
   /**
-   * @brief 沿用舵轮的姿态重建、滤波与坡度回差，按麦轮驱动方向分配重力补偿。
-   * @details g_chassis = Rz(yaw) * Rx(pitch) * R_axes * g_ahrs。
-   *          R_axes 将 AHRS 的 x 前、y 左、z 上转为云台关节使用的 x 右、y 前、z 上。
-   *          BMI088 rotation 只补偿 C 板安装朝向；AHRS yaw 不参与重力重建。
+   * @brief 从底盘本地 AHRS 的 roll、pitch 计算坡面重力，按麦轮驱动方向分配补偿。
+   * @details AHRS 为 x 前、y 左、z 上，麦轮为 x 右、y 前、z 上。
+   *          IMU 固定在底盘上，只需固定轴映射，与云台关节角无关。
    */
   void GravityFeedforward()
   {
@@ -754,12 +801,13 @@ class Mecanum
     }
     gravity_ff_debug_.active = false;
 
-    const auto NOW_MS = LibXR::Timebase::GetMilliseconds();
-    auto is_fresh = [NOW_MS](bool received, LibXR::MillisecondTimestamp rx_time)
-    { return received && (NOW_MS - rx_time).ToMillisecond() <= GRAVITY_FF_TIMEOUT_MS; };
-    const bool INPUT_VALID = is_fresh(gravity_euler_received_, gravity_euler_rx_time_) &&
-                             is_fresh(gravity_yaw_received_, gravity_yaw_rx_time_) &&
-                             is_fresh(gravity_pitch_received_, gravity_pitch_rx_time_);
+    const auto NOW_US = LibXR::Timebase::GetMicroseconds();
+    const float ROLL = gravity_euler_.Roll();
+    const float PITCH = gravity_euler_.Pitch();
+    const bool INPUT_VALID =
+        gravity_euler_received_ &&
+        (NOW_US - gravity_sample_time_).ToMicrosecond() <= GRAVITY_FF_TIMEOUT_US &&
+        std::isfinite(ROLL) && std::isfinite(PITCH);
     gravity_ff_debug_.input_valid = INPUT_VALID;
     const bool CONTROL_ENABLED = chassis_event_ == ChassisMode::INDEPENDENT ||
                                  chassis_event_ == ChassisMode::ROTOR ||
@@ -773,37 +821,10 @@ class Mecanum
       return;
     }
 
-    /* 从 AHRS 发布坐标系的 ZYX 欧拉角得到重力，只使用 roll/pitch。 */
-    const float ROLL = gravity_euler_.Roll();
-    const float PITCH = gravity_euler_.Pitch();
-    const float G_AHRS_X = GRAVITY_ACCELERATION * sinf(PITCH);
-    const float G_AHRS_Y = -GRAVITY_ACCELERATION * cosf(PITCH) * sinf(ROLL);
-    const float G_AHRS_Z = -GRAVITY_ACCELERATION * cosf(PITCH) * cosf(ROLL);
-
-    /* 芯片 x 朝前、y 朝左、z 朝上 -> 底盘约定 x 右、y 前、z 上。 */
-    const float G_P_X = -G_AHRS_Y;
-    const float G_P_Y = G_AHRS_X;
-    const float G_P_Z = G_AHRS_Z;
-
-    /* pitch 关节绕 +x，正角抬头。 */
-    const float PITCH_JOINT = GRAVITY_FF_PITCH_SIGN * gravity_pitch_motor_angle_;
-    const float CP = cosf(PITCH_JOINT);
-    const float SP = sinf(PITCH_JOINT);
-    const float G_Y_X = G_P_X;
-    const float G_Y_Y = CP * G_P_Y - SP * G_P_Z;
-    const float G_Y_Z = SP * G_P_Y + CP * G_P_Z;
-
-    /* 与 FOLLOW 模式中云台系到底盘系的旋转方向一致。 */
-    const float YAW_JOINT = GRAVITY_FF_YAW_SIGN * current_yaw_;
-    const float CY = cosf(YAW_JOINT);
-    const float SY = sinf(YAW_JOINT);
-    const float G_BODY[3] = {CY * G_Y_X - SY * G_Y_Y, SY * G_Y_X + CY * G_Y_Y, G_Y_Z};
-    if (!std::isfinite(G_BODY[0]) || !std::isfinite(G_BODY[1]) ||
-        !std::isfinite(G_BODY[2]))
-    {
-      ResetGravityFeedforward();
-      return;
-    }
+    /* ZYX 欧拉角重建重力，麦轮坐标为 (-y_ahrs, x_ahrs, z_ahrs)。 */
+    const float G_COS_PITCH = GRAVITY_ACCELERATION * cosf(PITCH);
+    const float G_BODY[3] = {G_COS_PITCH * sinf(ROLL), GRAVITY_ACCELERATION * sinf(PITCH),
+                             -G_COS_PITCH * cosf(ROLL)};
 
     const float RC = 1.0f / (static_cast<float>(LibXR::TWO_PI) * GRAVITY_FF_LPF_HZ);
     const float ALPHA = dt_ / (RC + dt_);
@@ -1064,18 +1085,23 @@ class Mecanum
   }
 
  private:
+  void ResetDrivePids()
+  {
+    pid_omega_.Reset();
+    pid_velocity_x_.Reset();
+    pid_velocity_y_.Reset();
+    for (auto& pid : pid_wheel_speed_) pid.Reset();
+  }
+
   const ChassisParam PARAM;
   float measured_motor_omega_[4]{0.0f, 0.0f, 0.0f, 0.0f};
   static constexpr float GRAVITY_ACCELERATION = 9.80665f;
   /* 沿用舵轮前馈参数，保持现有 ChassisParam/YAML 构造接口。 */
-  static constexpr uint32_t GRAVITY_FF_TIMEOUT_MS = 50;
+  static constexpr uint32_t GRAVITY_FF_TIMEOUT_US = 50000;
   static constexpr float GRAVITY_FF_LPF_HZ = 10.0f;
   static constexpr float GRAVITY_FF_ON_RAD = 3.0f * static_cast<float>(M_PI) / 180.0f;
   static constexpr float GRAVITY_FF_OFF_RAD = 2.0f * static_cast<float>(M_PI) / 180.0f;
   static constexpr float GRAVITY_FF_FRICTION = 0.7f;
-  /* +1：yaw 俯视逆时针、pitch 抬头为正，沿用舵轮约定，上车核对。 */
-  static constexpr float GRAVITY_FF_YAW_SIGN = 1.0f;
-  static constexpr float GRAVITY_FF_PITCH_SIGN = 1.0f;
   static constexpr float FRICTION_OMEGA_DEADBAND = 0.1f;  ///< 输出轴角速度死区 (rad/s)
 
   struct GravityFeedforwardDebug
@@ -1092,13 +1118,8 @@ class Mecanum
   bool feedback_valid_ = false;
   float gravity_torque_ff_[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   LibXR::EulerAngle<float> gravity_euler_{};
-  float gravity_pitch_motor_angle_ = 0.0f;
-  LibXR::MillisecondTimestamp gravity_euler_rx_time_ = 0;
-  LibXR::MillisecondTimestamp gravity_yaw_rx_time_ = 0;
-  LibXR::MillisecondTimestamp gravity_pitch_rx_time_ = 0;
+  LibXR::MicrosecondTimestamp gravity_sample_time_ = 0;
   bool gravity_euler_received_ = false;
-  bool gravity_yaw_received_ = false;
-  bool gravity_pitch_received_ = false;
   float gravity_body_filtered_[3] = {0.0f, 0.0f, 0.0f};
   bool gravity_filter_initialized_ = false;
   bool gravity_ff_engaged_ = false;
@@ -1158,7 +1179,13 @@ class Mecanum
                                            LibXR::PID<float>(LibXR::PID<float>::Param())};
 
   CMD* cmd_;
-  CMD::ChassisCMD cmd_data_;
+  CMD::ChassisCMD cmd_data_{};
+  uint64_t cmd_time_ = 0;
+  ChassisMotion::AutoCmd auto_cmd_{};
+  uint64_t auto_cmd_time_ = 0;
+  bool auto_allowed_ = false;
+  bool auto_inhibited_ = false;
+  bool auto_driving_ = false;
 
   PowerControl* power_control_;
   PowerControlData power_control_data_;
