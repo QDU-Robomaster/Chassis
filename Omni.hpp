@@ -23,6 +23,7 @@ depends: []
 #include "thread.hpp"
 #include "timebase.hpp"
 #include "timer.hpp"
+#include "transform.hpp"
 
 #define M3508_NM_TO_LSB_RATIO 52437.5f /* 3508 转子扭矩到电机控制值的比例 */
 
